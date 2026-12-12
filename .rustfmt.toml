@@ -1,0 +1,13 @@
+unstable = true
+
+disable_all_formatting = true
+struct_lit_single_line = false
+edition = "2024"
+empty_item_single_line = false
+enum_discrim_align_threshold = 40
+format_macro_matchers = true
+match_arm_blocks      = false
+overflow_delimited_expr  = true
+single_line_if_else_max_width = 0
+single_line_let_else_max_width = 0
+struct_field_align_threshold = 40

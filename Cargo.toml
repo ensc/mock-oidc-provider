@@ -1,0 +1,45 @@
+[package]
+name = "mock-oidc-provider"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+description = "Stateless mock OpenID Connect provider for tests (TEST ONLY)"
+repository = "https://github.com/ensc/mock-oidc-provider"
+readme = "README.md"
+keywords = ["oidc", "openid-connect", "oauth2", "mock", "testing"]
+categories = ["development-tools::testing", "authentication"]
+
+[[bin]]
+name = "mock-oidc-provider"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["macros"] }
+base64 = "0.23"
+chrono = "0.4"
+clap = { version = "4", features = ["derive", "wrap_help"] }
+openidconnect = { version = "4", default-features = false }
+rand = "0.10"
+rsa = { version = "0.10", features = ["getrandom", "pkcs1v15"] }
+serde = "1"
+serde_derive = "1"
+serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "net"] }
+url = "2"
+
+[dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json", "form"] }
+
+[lints.clippy]
+redundant_field_names = "allow"
+
+# RSA key generation of the tests: fast also in debug builds
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.rsa]
+opt-level = 3
