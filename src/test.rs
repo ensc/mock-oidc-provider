@@ -3,7 +3,7 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 use openidconnect::core::{ CoreIdToken, CoreIdTokenClaims, CoreIdTokenVerifier, CoreJsonWebKeySet };
-use openidconnect::{ ClientId, ClientSecret };
+use openidconnect::{ ClientId, ClientSecret, JsonWebKey as _ };
 
 use super::*;
 
@@ -310,4 +310,65 @@ async fn test_06() {
     // the option of the binary
     assert_eq!("id:s:x".parse::<Client>(), Ok(Client::new("id", "s:x")));
     assert!(":s".parse::<Client>().is_err() && "id".parse::<Client>().is_err());
+}
+
+/// Key rotation: the JWKS requests are counted per mock; after
+/// `rotate()` a new key (`test-2`) signs and is the only one in the JWKS,
+/// a token of the old key does not verify with it; another mock keeps
+/// its key
+#[tokio::test]
+async fn test_07() {
+    let mock = MockOidc::start().await;
+    let other = MockOidc::start().await;
+    let user = MockUser::new("jdoe", "Jane Doe");
+    let kid = |jwks: &CoreJsonWebKeySet| jwks.keys().iter()
+        .map(|k| k.key_id().unwrap().to_string())
+        .collect::<Vec<_>>();
+    let jwks = async |mock: &MockOidc| -> CoreJsonWebKeySet {
+        client().get(format!("{}/jwks", mock.issuer())).send().await.unwrap().json().await.unwrap()
+    };
+
+    assert_eq!(mock.jwks_fetches(), 0);
+    login(&mock, &user, None).await.unwrap();
+    assert_eq!(mock.jwks_fetches(), 1);
+    assert_eq!(kid(&jwks(&mock).await), ["test-0"]);
+    assert_eq!(mock.jwks_fetches(), 2);
+
+    // a token of the old key
+    let (code, _) = authorize(&user.authorize_url(&request(&mock), None)).await;
+    let old: serde_json::Value = token(&mock, &code, &mock.client().secret, VERIFIER).await.json().await.unwrap();
+    let old: CoreIdToken = old["id_token"].as_str().unwrap().parse().unwrap();
+
+    mock.rotate();
+    assert_eq!(kid(&jwks(&mock).await), ["test-2"]);
+    login(&mock, &user, None).await.unwrap();
+
+    let verifier = CoreIdTokenVerifier::new_confidential_client(
+        ClientId::new(mock.client().id.clone()),
+        ClientSecret::new(mock.client().secret.clone()),
+        IssuerUrl::new(mock.issuer().into()).unwrap(),
+        jwks(&mock).await);
+
+    assert!(old.claims(&verifier, &Nonce::new("the-nonce".into())).is_err());
+
+    // the other mock: its key, its count
+    assert_eq!(other.jwks_fetches(), 0);
+    assert_eq!(kid(&jwks(&other).await), ["test-0"]);
+    login(&other, &user, None).await.unwrap();
+    assert_eq!(other.jwks_fetches(), 2);
+}
+
+/// `email_verified`: `true` with an email, a further claim replaces it
+#[tokio::test]
+async fn test_08() {
+    let mock = MockOidc::start().await;
+    let user = MockUser::new("jdoe", "Jane Doe").with_email("jane.doe@example.org");
+    let claims = login(&mock, &user, None).await.unwrap();
+
+    assert_eq!(claims.email_verified(), Some(true));
+
+    let claims = login(&mock, &user.with_claim("email_verified", false), None).await.unwrap();
+
+    assert_eq!(claims.email().map(|e| e.as_str()), Some("jane.doe@example.org"));
+    assert_eq!(claims.email_verified(), Some(false));
 }

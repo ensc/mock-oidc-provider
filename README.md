@@ -31,7 +31,7 @@ interfere, and no test has to register users first.
 
 ```toml
 [dev-dependencies]
-mock-oidc-provider = { git = "https://github.com/ensc/mock-oidc-provider.git", tag = "v0.1.0" }
+mock-oidc-provider = { git = "https://github.com/ensc/mock-oidc-provider.git", tag = "v0.1.1" }
 ```
 
 ```rust
@@ -82,6 +82,10 @@ An axum `Router` for an own server: `mock_oidc_provider::router(issuer, clients)
 | `with_auth_age(secs)` | `auth_time` = now − `secs` | 0 |
 | `with_claim(name, value)` | any further claim (JSON value) | none |
 
+A further claim `email_verified` replaces the default `true` of
+`with_email`, e.g. `with_claim("email_verified", false)` for an address
+which the provider does not assert.
+
 A request with `prompt=login`, or with a `max_age` smaller than the age
 of the login, "logs in again": `auth_time` is now.  `max_age=0` is
 ignored.
@@ -92,6 +96,17 @@ ignored.
 `WrongAudience`, `WrongIssuer`, `WrongNonce`, `Expired`, `NoAuthTime`
 (valid, but without `auth_time`).  `Misbehave::ALL` lists them for a
 loop.
+
+### Key rotation
+
+```rust
+mock.jwks_fetches();    // requests of the JWKS of this mock so far
+mock.rotate();          // a new key (key id "test-2") signs, the JWKS has only it
+```
+
+For tests of the caching of the keys by a client: a token with an
+unknown key id must make it fetch the JWKS again.  The rotation is per
+mock; logout tokens stay signed by the first key.
 
 ### Back-channel logout
 
@@ -122,7 +137,7 @@ OpenID Connect parameters.
 | `mock_amr` | `amr`, comma separated; `-` omits the claim |
 | `mock_sid` | `sid`; `-` omits the claim |
 | `mock_auth_age` | seconds since the login |
-| `mock_claims` | further claims, a JSON object |
+| `mock_claims` | further claims, a JSON object (`email_verified` replaces the default) |
 | `mock_misbehave` | an invalid ID token: `bad-signature`, `unknown-key`, `wrong-audience`, `wrong-issuer`, `wrong-nonce`, `expired`, `no-auth-time` |
 
 ## Binary

@@ -43,7 +43,9 @@
 //!   `max_age` smaller than the age; `max_age=0` is ignored (as by
 //!   authentik).
 //! - `mock_claims`: further claims of the ID token as a JSON object
-//!   ([`MockUser::with_claim`]); they do not replace the claims above
+//!   ([`MockUser::with_claim`]); they do not replace the claims above,
+//!   except `email_verified` (default `true` with an email; e.g. `false`
+//!   for an address which the provider does not assert)
 //!
 //! With `mock_uid` the mock redirects to the `redirect_uri` with a code at
 //! once; without it, it shows a login form with these fields (manual
@@ -53,7 +55,8 @@
 //! The defaults follow authentik (hashed `sub`, `sid`, `groups`, `amr`,
 //! `max_age=0`); other providers may differ.
 
-use std::sync::LazyLock;
+use std::sync::{ Arc, LazyLock };
+use std::sync::atomic::{ AtomicBool, AtomicUsize, Ordering };
 
 use axum::Router;
 use axum::extract::{ Form, Query, State };
@@ -137,10 +140,43 @@ fn genrsa() -> String {
 /// published; [`Misbehave::BadSignature`], [`Misbehave::UnknownKey`])
 static KEYS: LazyLock<[String; 2]> = LazyLock::new(|| [genrsa(), genrsa()]);
 
-/// The key `KEYS[key]` with the key id `test-<kid>`
+/// The signing key after [`MockOidc::rotate`] (made at the first
+/// rotation)
+static ROTATED: LazyLock<String> = LazyLock::new(genrsa);
+
+/// The key `key` (0, 1: [`KEYS`]; [`KeyState::ROTATED`]: [`ROTATED`])
+fn pem(key: usize) -> &'static str {
+    match key {
+        KeyState::ROTATED	=> &ROTATED,
+        k			=> &KEYS[k],
+    }
+}
+
+/// The key `key` ([`pem`]) with the key id `test-<kid>`
 fn signing_key(key: usize, kid: usize) -> CoreRsaPrivateSigningKey {
-    CoreRsaPrivateSigningKey::from_pem(&KEYS[key], Some(JsonWebKeyId::new(format!("test-{kid}"))))
+    CoreRsaPrivateSigningKey::from_pem(pem(key), Some(JsonWebKeyId::new(format!("test-{kid}"))))
         .expect("invalid test key")
+}
+
+/// The keys of one mock: whether it rotated its signing key, and the
+/// requests of its JWKS (tests of the caching of a client)
+#[derive(Debug, Default)]
+struct KeyState {
+    rotated:		AtomicBool,
+    jwks_fetches:	AtomicUsize,
+}
+
+impl KeyState {
+    /// the signing key after a rotation (key id `test-2`)
+    const ROTATED: usize = 2;
+
+    /// The signing key: 0, [`Self::ROTATED`] after a rotation
+    fn current(&self) -> usize {
+        match self.rotated.load(Ordering::Relaxed) {
+            true	=> Self::ROTATED,
+            false	=> 0,
+        }
+    }
 }
 
 /// Kinds of invalid ID tokens
@@ -267,7 +303,8 @@ impl MockUser {
     }
 
     /// A further claim `name` of the ID token (not one of the claims set
-    /// by the other methods)
+    /// by the other methods; except `email_verified`, which replaces the
+    /// default `true` of [`Self::with_email`])
     pub fn with_claim(mut self, name: &str, value: impl Into<serde_json::Value>) -> Self {
         self.claims.insert(name.into(), value.into());
         self
@@ -354,6 +391,7 @@ impl Grant {
 struct Provider {
     issuer:	String,
     clients:	std::sync::Arc<[Client]>,
+    keys:	Arc<KeyState>,
 }
 
 impl Provider {
@@ -365,6 +403,11 @@ impl Provider {
 /// The routes of the mock for the issuer `issuer` (`http://host:port`)
 /// and `clients`
 pub fn router(issuer: &str, clients: impl IntoIterator<Item = Client>) -> Router {
+    router_with(issuer, clients, Arc::default())
+}
+
+/// [`router`] with the keys of a [`MockOidc`]
+fn router_with(issuer: &str, clients: impl IntoIterator<Item = Client>, keys: Arc<KeyState>) -> Router {
     // generate the keys before serving (blocking)
     LazyLock::force(&KEYS);
 
@@ -376,6 +419,7 @@ pub fn router(issuer: &str, clients: impl IntoIterator<Item = Client>) -> Router
         .with_state(Provider {
             issuer:	issuer.trim_end_matches('/').to_string(),
             clients:	clients.into_iter().collect(),
+            keys:	keys,
         })
 }
 
@@ -384,6 +428,7 @@ pub fn router(issuer: &str, clients: impl IntoIterator<Item = Client>) -> Router
 pub struct MockOidc {
     issuer:	String,
     clients:	Vec<Client>,
+    keys:	Arc<KeyState>,
     task:	tokio::task::JoinHandle<()>,
 }
 
@@ -423,13 +468,14 @@ impl MockOidc {
         let listener = tokio::net::TcpListener::bind("localhost:0").await
             .expect("failed to bind mock oidc provider");
         let issuer = format!("http://localhost:{}", listener.local_addr().unwrap().port());
-        let router = router(&issuer, clients.clone());
+        let keys = Arc::<KeyState>::default();
+        let router = router_with(&issuer, clients.clone(), keys.clone());
 
         let task = tokio::spawn(async move {
             axum::serve(listener, router).await.unwrap();
         });
 
-        Self { issuer, clients, task }
+        Self { issuer, clients, keys, task }
     }
 
     pub fn issuer(&self) -> &str {
@@ -439,6 +485,21 @@ impl MockOidc {
     /// The first client (the one of [`Self::start`])
     pub fn client(&self) -> &Client {
         &self.clients[0]
+    }
+
+    /// Rotates the signing key of this mock (key rotation of a provider):
+    /// a new key with a new key id (`test-2`) signs the ID tokens and is
+    /// the only one in the JWKS.  Other mocks keep their key.  Logout
+    /// tokens ([`LogoutToken::sign`]) stay signed by the first key.
+    pub fn rotate(&self) {
+        LazyLock::force(&ROTATED);
+        self.keys.rotated.store(true, Ordering::Relaxed);
+    }
+
+    /// The number of requests of the JWKS so far (tests of the caching of
+    /// the keys by a client)
+    pub fn jwks_fetches(&self) -> usize {
+        self.keys.jwks_fetches.load(Ordering::Relaxed)
     }
 }
 
@@ -456,8 +517,11 @@ async fn discovery(State(Provider { issuer, .. }): State<Provider>) -> Response 
     })).into_response()
 }
 
-async fn jwks() -> Response {
-    axum::Json(CoreJsonWebKeySet::new(vec![signing_key(0, 0).as_verification_key()])).into_response()
+async fn jwks(State(provider): State<Provider>) -> Response {
+    let key = provider.keys.current();
+
+    provider.keys.jwks_fetches.fetch_add(1, Ordering::Relaxed);
+    axum::Json(CoreJsonWebKeySet::new(vec![signing_key(key, key).as_verification_key()])).into_response()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -680,9 +744,12 @@ async fn token(State(provider): State<Provider>, headers: HeaderMap, Form(form):
         .set_name(Some(LocalizedClaim::from(EndUserName::new(grant.name.clone()))));
 
     if let Some(email) = &grant.email {
-        standard = standard
-            .set_email(Some(EndUserEmail::new(email.clone())))
-            .set_email_verified(Some(true));
+        standard = standard.set_email(Some(EndUserEmail::new(email.clone())));
+
+        // `email_verified` of the further claims wins (e.g. `false`)
+        if !grant.claims.contains_key("email_verified") {
+            standard = standard.set_email_verified(Some(true));
+        }
     }
 
     let claims = IdTokenClaims::<MockClaims, CoreGenderClaim>::new(
@@ -704,10 +771,11 @@ async fn token(State(provider): State<Provider>, headers: HeaderMap, Form(form):
         });
 
     let access_token = AccessToken::new(format!("access-{}", grant.uid));
+    let current = provider.keys.current();
     let key = match misbehave {
-        Some(Misbehave::BadSignature)	=> signing_key(1, 0),
+        Some(Misbehave::BadSignature)	=> signing_key(1, current),
         Some(Misbehave::UnknownKey)	=> signing_key(1, 1),
-        _				=> signing_key(0, 0),
+        _				=> signing_key(current, current),
     };
 
     let id_token = MockIdToken::new(claims, &key, CoreJwsSigningAlgorithm::RsaSsaPkcs1V15Sha256,
